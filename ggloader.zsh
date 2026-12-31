@@ -27,10 +27,6 @@ _ggl_set_default GGL_LOG /dev/null
 
 _ggl_set_default GGL_HOME "$HOME/.cache/ggl"
 
-_ggl_git_current_branch() {
-	git branch --no-color | grep '^\* ' | grep -v 'no branch' | sed 's/^* //g'
-}
-
 # Usage:
 #   _ggl_ensure_repo output_assoc_arr <args...>
 # TODO:
@@ -130,9 +126,9 @@ ggl-update() {
     _local_git rev-parse --is-inside-work-tree &>>! $GGL_LOG
 
     if [[ $? == 0 ]]; then 
-      printf "Checkig repo [%s]... " ${repo_name}
+      current_branch=$(_local_git symbolic-ref --quiet --short HEAD 2>> "${GGL_LOG}")
 
-      current_branch=$(_ggl_git_current_branch)
+      printf "Checkig repo [%s:%s]... " ${repo_name} ${current_branch}
 
       from_commit_id=$(_local_git log --format="%H" -n 1)
 

@@ -29,11 +29,12 @@ _ggl_set_default GGL_HOME "$HOME/.cache/ggl"
 
 # Usage:
 #   _ggl_ensure_repo output_assoc_arr <args...>
+# Returns 1, after printing an error, if the repository or the requested path is not available.
 # TODO:
 # - try to download only the minimum instead of the whole repository
 _ggl_ensure_repo() {
   local repo_name full_local_path plugin_name args
-  local start took
+  local start took clone_output
 
   local var=$1
   shift
@@ -42,17 +43,31 @@ _ggl_ensure_repo() {
   repo_name=${plugin_name:h2}
   full_local_path="$GGL_HOME/$plugin_name"
 
-  if [[ ! -d "$full_local_path" ]]; then
+  # A repository that is already there doesn't need to be cloned, even if the requested path is missing.
+  if [[ ! -d "$full_local_path" && ! -e "$GGL_HOME/$repo_name/.git" ]]; then
     start=$(date +'%s')
     printf "Cloning repo [%s]..." ${repo_name}
 
-    git clone --single-branch --depth 1 "https://github.com/$repo_name" "$GGL_HOME/$repo_name" &>>! $GGL_LOG
+    if ! clone_output=$(git clone --single-branch --depth 1 "https://github.com/$repo_name" "$GGL_HOME/$repo_name" 2>&1); then
+      print -r -- "$clone_output" >>! $GGL_LOG
+      printf "failed.\n"
+      print -r -- "GGLoader: Unable to clone [$repo_name]:" >&2
+      print -r -- "$clone_output" >&2
+      return 1
+    fi
+    print -r -- "$clone_output" >>! $GGL_LOG
 
     took=$(( $(date +'%s') - $start ))
     printf "done. Took %ds.\n" $took
   fi
 
+  # Register the repository before checking the path, so that `ggl update` can fetch a path added later.
   GGL_REPOS[$repo_name]="$GGL_HOME/$repo_name"
+
+  if [[ ! -d "$full_local_path" ]]; then
+    print -r -- "GGLoader: [$plugin_name] not found in repo [$repo_name], if it was added recently run \`ggl update\`." >&2
+    return 1
+  fi
 
   builtin typeset -A args
   args[name]=$plugin_name
@@ -65,7 +80,7 @@ _ggl_ensure_repo() {
 # Usage:
 #   ggl bundle <github_user>/<repository>[/<path>] [<script_file_name>]
 ggl-bundle() {
-  builtin typeset -A bundle; _ggl_ensure_repo  'bundle' ${=@}
+  builtin typeset -A bundle; _ggl_ensure_repo  'bundle' ${=@} || return 1
 
   bundle_file=${2:-${bundle[name]:t}.plugin.zsh}
 
@@ -77,7 +92,7 @@ ggl-bundle() {
 # Usage:
 #   ggl theme <github_user>/<repository>[/<path>] [<script_file_name>]
 ggl-theme() {
-  builtin typeset -A theme; _ggl_ensure_repo  'theme' ${=@}
+  builtin typeset -A theme; _ggl_ensure_repo  'theme' ${=@} || return 1
 
   theme_file=${2:-${theme[path]:t}.zsh-theme}
 
@@ -92,7 +107,7 @@ ggl-theme() {
 #   ggl config <github_user>/<repository>[/<path>] [<config_file_name>]
 ggl-config() {
   local ln_source_file ln_target_file
-  builtin typeset -A config; _ggl_ensure_repo  'config' ${=@}
+  builtin typeset -A config; _ggl_ensure_repo  'config' ${=@} || return 1
 
   conf_file=${2:-${config[path]:t}.conf}
 
@@ -105,7 +120,9 @@ ggl-config() {
   fi
 }
 
-# Updates every plugin
+# Updates every plugin. Local changes to the repositories cloned by ggloader are discarded, while
+# everything else (i.e. bundles installed with `install-local`) is never touched.
+# Returns 1 if at least one repository can't be updated.
 # Usage:
 #   ggl update
 # TODO:
@@ -113,6 +130,9 @@ ggl-config() {
 # - accept argument in order to update single repositories
 ggl-update() {
   local now update_log from_commit_id to_commit_id current_branch
+  local repo_name repo_path git_output
+  local -a repo_git
+  local -i exit_code=0
 
   update_log="$GGL_HOME/update.log"
   touch $update_log
@@ -121,34 +141,63 @@ ggl-update() {
 
   printf "############ Updated on %s ############\n" ${now} >> $update_log
   for repo_name repo_path in "${(@kv)GGL_REPOS}"; do
-    _local_git () { git -C $repo_path "$@" }
+    # Never touch a repository reached through a symlink, it's someone's working copy.
+    if [[ "${repo_path:A}" != "${GGL_HOME:A}/$repo_name" ]]; then
+      printf "Skipping repo [%s], it is a local install.\n" ${repo_name}
+      continue
+    fi
 
-    _local_git rev-parse --is-inside-work-tree &>>! $GGL_LOG
+    if [[ ! -d "$repo_path/.git" ]]; then
+      printf "Skipping repo [%s], it is not a git clone.\n" ${repo_name}
+      continue
+    fi
 
-    if [[ $? == 0 ]]; then 
-      current_branch=$(_local_git symbolic-ref --quiet --short HEAD 2>> "${GGL_LOG}")
+    # Without an explicit git dir, git could pick a parent repository or the one in $GIT_DIR.
+    repo_git=(git -C "${repo_path:A}" --git-dir="${repo_path:A}/.git" --work-tree="${repo_path:A}")
 
-      printf "Checkig repo [%s:%s]... " ${repo_name} ${current_branch}
+    current_branch=$("${repo_git[@]}" symbolic-ref --quiet --short HEAD 2>>! $GGL_LOG)
 
-      from_commit_id=$(_local_git log --format="%H" -n 1)
+    printf "Checking repo [%s:%s]... " ${repo_name} "${current_branch}"
 
-      _local_git fetch --depth 1 &>>! $GGL_LOG
-      _local_git reset --hard origin/$current_branch &>>! $GGL_LOG
-      _local_git clean -dfx &>>! $GGL_LOG
+    if [[ -z "$current_branch" ]]; then
+      printf "failed.\n"
+      print -r -- "GGLoader: Unable to update [$repo_name]: no branch checked out" >&2
+      printf "Repo [%s] update failed\n" ${repo_name} >> $update_log
+      exit_code=1
+      continue
+    fi
 
-      to_commit_id=$(_local_git log --format="%H" -n 1)
+    from_commit_id=$("${repo_git[@]}" log --format="%H" -n 1 2>>! $GGL_LOG)
 
-      if [[ ${from_commit_id} != ${to_commit_id} ]]; then
-        printf "Repo [%s] updated: %s -> %s\n" ${repo_name} ${from_commit_id} ${to_commit_id} >> $update_log
-        printf "updated to [%s].\n" ${to_commit_id}
-      else
-        printf "Repo [%s] already up to date\n" ${repo_name} >> $update_log
-        printf "already up to date.\n"
-      fi
+    if ! git_output=$({
+      "${repo_git[@]}" fetch --depth 1 &&
+      "${repo_git[@]}" reset --hard "origin/$current_branch" &&
+      "${repo_git[@]}" clean -dfx
+    } 2>&1); then
+      print -r -- "$git_output" >>! $GGL_LOG
+      printf "failed.\n"
+      print -r -- "GGLoader: Unable to update [$repo_name]:" >&2
+      print -r -- "$git_output" >&2
+      printf "Repo [%s] update failed\n" ${repo_name} >> $update_log
+      exit_code=1
+      continue
+    fi
+    print -r -- "$git_output" >>! $GGL_LOG
+
+    to_commit_id=$("${repo_git[@]}" log --format="%H" -n 1)
+
+    if [[ ${from_commit_id} != ${to_commit_id} ]]; then
+      printf "Repo [%s] updated: %s -> %s\n" ${repo_name} ${from_commit_id} ${to_commit_id} >> $update_log
+      printf "updated to [%s].\n" ${to_commit_id}
+    else
+      printf "Repo [%s] already up to date\n" ${repo_name} >> $update_log
+      printf "already up to date.\n"
     fi
   done
 
   printf "##################################################################\n\n" >> $update_log
+
+  return $exit_code
 }
 
 # Install a local bundle

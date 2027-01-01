@@ -36,10 +36,20 @@ Updates every active bundles and themes
 ggl update
 ```
 
+Local changes to the repositories cloned by ggloader are discarded. Bundles installed with `install-local` are skipped.
+
 Install a local bundle, mainly for debug purpose. This will create a symlink pointing to the local bundle into `~/.config/ggl/<github_user>/<repository>[/<path>]`
 ```sh
 ggl install-local <absolute_source_path> <github_user>/<repository>[/<path>]
 ```
+
+## Tests
+
+```sh
+zsh tests/run.zsh
+```
+
+They use local repositories in a temporary folder, no network is needed.
 
 ## Limitations
 
